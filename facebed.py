@@ -3520,6 +3520,7 @@ def format_reel_post_embed(post: ParsedPost) -> str:
     )
     post_date = Utils.timestamp_to_str(post.date)
     site_name = escape(f'{get_credit()}\n{post_date}\n{reaction_str}', quote=True)
+    og_title = post.author_name + (f'\n{post.text}' if post.text else '')
     color = '#0866ff'
 
     return Utils.prettify(f'''<!DOCTYPE html>
@@ -3527,7 +3528,7 @@ def format_reel_post_embed(post: ParsedPost) -> str:
         <head>
             <title>{get_credit()}</title>
             <meta charset="UTF-8"/>
-            <meta property="og:title" content="{escape(post.author_name)}"/>
+            <meta property="og:title" content="{escape(og_title)}"/>
             <meta property="og:description" content="{escape(post.text[:1024])}"/>
             <meta property="og:site_name" content="{site_name}"/>
             <meta property="og:url" content="{escape(quote(post.url), quote=True)}"/>
