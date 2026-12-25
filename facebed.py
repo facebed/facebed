@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 import traceback
-from collections import OrderedDict
+from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
@@ -225,20 +225,60 @@ cffi = CFFI()
 
 
 class ServiceMetrics:
+    """Counters since start, plus a sliding window that shows how the server is doing right now."""
+    window_secs: int = 900
+    min_samples: int = 20  # too few recent requests to judge below this
+    degraded_below: float = 0.5
+
     def __init__(self) -> None:
         self._started_at = time.monotonic()
         self._requests = 0
         self._errors = 0
+        self._cache_hits = 0
+        self._reports_dropped = 0
+        self._failures: Counter = Counter()
+        self._recent: deque = deque(maxlen=10_000)  # (finished at, failure reason or '', seconds)
         self._lock = threading.Lock()
 
-    def record(self, failed: bool) -> None:
+    def record(self, reason: str = '', seconds: float = 0.0, cached: bool = False) -> None:
         with self._lock:
             self._requests += 1
-            self._errors += failed
+            self._cache_hits += cached
+            if reason:
+                self._errors += 1
+                self._failures[reason] += 1
+            self._recent.append((time.monotonic(), reason, seconds))
 
-    def snapshot(self) -> tuple[int, int, int]:
+    def report_dropped(self) -> None:
         with self._lock:
-            return int(time.monotonic() - self._started_at), self._requests, self._errors
+            self._reports_dropped += 1
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            now = time.monotonic()
+            while self._recent and now - self._recent[0][0] > self.window_secs:
+                self._recent.popleft()
+            total = len(self._recent)
+            failed = Counter(reason for _, reason, _ in self._recent if reason)
+            times = sorted(seconds for _, _, seconds in self._recent)
+            success = round(1 - sum(failed.values()) / total, 3) if total else None
+            return {
+                'status': 'degraded' if total >= self.min_samples and success < self.degraded_below else 'ok',
+                'uptime_secs': int(now - self._started_at),
+                'requests': self._requests,
+                'errors': self._errors,
+                'cache_hits': self._cache_hits,
+                'failures': dict(self._failures.most_common()),
+                'recent': {
+                    'window_secs': self.window_secs,
+                    'requests': total,
+                    'success_rate': success,
+                    'failures': dict(failed.most_common()),
+                    'median_ms': round(times[total // 2] * 1000) if total else None,
+                    'p95_ms': round(times[min(total - 1, int(total * 0.95))] * 1000) if total else None,
+                },
+                'reports_dropped': self._reports_dropped,
+            }
 
 
 service_metrics = ServiceMetrics()
@@ -422,6 +462,7 @@ class Utils:
         try:
             Utils._reports.put_nowait((wh, msg, file_content, filename, embed))
         except queue.Full:
+            service_metrics.report_dropped()
             logging.warning('report queue full, dropped a webhook report')
 
     @staticmethod
@@ -1947,10 +1988,13 @@ def report_failure(path: str, error: Exception):
 
 @app.route('/healthz')
 def healthz():
-    uptime_secs, requests, errors = service_metrics.snapshot()
     response.content_type = 'application/json'
     response.headers['Cache-Control'] = 'no-store'
-    return json.dumps({'status': 'ok', 'uptime_secs': uptime_secs, 'requests': requests, 'errors': errors})
+    with _embed_cache_lock:
+        cache_entries = len(_embed_cache)
+    # always 200: "degraded" usually means Facebook is walling us, which a restart does not fix
+    return json.dumps({**service_metrics.snapshot(), 'cache_entries': cache_entries,
+                       'reports_queued': Utils._reports.qsize()})
 
 
 EMBED_CACHE_SECONDS = 900  # same lifetime as the Cache-Control on success
@@ -1994,21 +2038,23 @@ def index(path: str):
     if cached:
         result, request.environ['facebed.post_title'] = cached
         response.headers['Cache-Control'] = 'public, max-age=900'
-        service_metrics.record(False)
+        service_metrics.record(cached=True)
         return result
 
+    started = time.perf_counter()
+    failure = None  # stays None for links that are not posts, which are not counted
     with cffi.request_scope(), Jq.memo():
         try:
             post = handle_facebook_path(path)
             result = format_full_post_embed(post)
             response.headers['Cache-Control'] = 'public, max-age=900'
             request.environ['facebed.post_title'] = post.author_name
-            service_metrics.record(False)
+            failure = ''
         except UnsupportedRouteException as e:
             report_failure(path, e)
             result = format_error_message_embed(f'{WWWFB}/{path}')
         except Exception as e:
-            service_metrics.record(True)
+            failure = getattr(e, 'reason_code', 'internal_error')
             report_failure(path, e)
             result = format_error_message_embed(f'{WWWFB}/{path}')
             if isinstance(e, NoDataException):
@@ -2018,8 +2064,12 @@ def index(path: str):
                         result = format_full_post_embed(post)
                         response.headers['Cache-Control'] = 'public, max-age=900'
                         request.environ['facebed.post_title'] = post.author_name
+                        failure = ''
                 except Exception:
                     logging.warning('preview-tag fallback failed\n%s', traceback.format_exc())
+
+        if failure is not None:
+            service_metrics.record(failure, time.perf_counter() - started)
 
         if not dump_requested and response.headers['Cache-Control'].startswith('public'):
             store_embed(path, result, request.environ.get('facebed.post_title', ''))

@@ -1,49 +1,109 @@
 <!DOCTYPE html>
-    <html>
-        <head>
-            <title>Facebed</title>
-            <link rel="icon" href="/favicon.ico" type="image/x-icon">
-            <style type="text/css">
-                html {background-color: #eee; font-family: Arial, sans-serif;}
-                body {background-color: #fff; border: 1px solid #ddd; padding: 15px; margin: 15px;}
-                pre, code {
-                    background-color: #818b981f;
-                    color: black;
-                    border-radius: 5px;
-                    padding: 3px;
-                    font-family: monospace;
-                }
-            </style>
-            <meta property="og:title" content="{|CREDIT|}"/>
-            <meta property="og:image" content="/banner.png">
-            <meta content="summary_large_image" name="twitter:card"/>
-            <meta property="og:description" content="A better Facebook embed provider for messaging apps."/>
-        </head>
-        <body>
-            <h1><img src="/favicon.ico" style="vertical-align: middle; width: 32px"> Facebed</h1>
-            <p>A better Facebook embed provider for messaging apps.</p>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>facebed - Facebook embeds for Discord</title>
+    <link rel="icon" href="/favicon.ico" type="image/x-icon">
+    <meta property="og:title" content="{|CREDIT|}">
+    <meta property="og:description" content="A better Facebook embed provider for messaging apps.">
+    <meta property="og:image" content="/banner.png">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="theme-color" content="#0866ff">
+    <style>
+        :root { color-scheme: light dark; --bg: #f5f6f8; --card: #fff; --line: #e3e5e9; --text: #1c1e21; --muted: #65676b; --accent: #0866ff; }
+        @media (prefers-color-scheme: dark) {
+            :root { --bg: #111214; --card: #1b1d21; --line: #2e3136; --text: #e8e9eb; --muted: #9a9ea6; --accent: #4c8dff; }
+        }
+        * { box-sizing: border-box; }
+        body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+        main { max-width: 640px; margin: 0 auto; padding: 56px 20px 32px; }
+        header { text-align: center; margin-bottom: 32px; }
+        header img { width: 56px; height: 56px; }
+        h1 { margin: 8px 0 4px; font-size: 2.2rem; letter-spacing: -0.02em; }
+        header p { margin: 0; color: var(--muted); }
+        section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; margin-bottom: 16px; }
+        h2 { margin: 0 0 12px; font-size: 1.05rem; }
+        p { margin: 0 0 10px; }
+        p:last-child, ul:last-child { margin-bottom: 0; }
+        code { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 0.9em; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; overflow-wrap: anywhere; }
+        .row { display: flex; gap: 8px; }
+        input { flex: 1; min-width: 0; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+        button { font: inherit; font-weight: 600; color: #fff; background: var(--accent); border: 0; border-radius: 8px; padding: 10px 18px; cursor: pointer; }
+        button:disabled { opacity: 0.45; cursor: default; }
+        input:focus-visible, button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+        #result { min-height: 1.55em; margin-top: 10px; color: var(--muted); overflow-wrap: anywhere; }
+        ul { margin: 0; padding-left: 20px; }
+        .muted { color: var(--muted); font-size: 0.92rem; }
+        a { color: var(--accent); text-decoration: none; }
+        a:hover { text-decoration: underline; }
+        footer { text-align: center; color: var(--muted); font-size: 0.85rem; margin-top: 28px; }
+        @media (max-width: 420px) { .row { flex-direction: column; } }
+    </style>
+</head>
+<body>
+<main>
+    <header>
+        <img src="/favicon.ico" alt="">
+        <h1>facebed</h1>
+        <p>Facebook links that embed properly in Discord and other chat apps.</p>
+    </header>
 
-            <h3>Usage:</h3>
-            Replace <code>facebook.com</code> with <code>facebed.com</code> or use <code>s/book/bed</code> in Discord. <br>
-            Append <code>/text</code> to the end of any supported URL to render a text-only version.
+    <section>
+        <h2><label for="link">Convert a link</label></h2>
+        <div class="row">
+            <input id="link" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://www.facebook.com/...">
+            <button id="copy" type="button" disabled>Copy</button>
+        </div>
+        <div id="result" role="status"></div>
+    </section>
 
-            <h3>Features:</h3>
-            Currently supported URL schemes include:
-            <pre>
-/:user/posts/:(id|hash)
-/share/p/:hash
-/permalink.php?story_fbid
-/story.php?story_fbid
-/groups/:id/posts/:(id|hash)
-/:user/posts/:(id|hash)?comment_id=:comment
-/groups/:id/posts/:post?comment_id=:comment&amp;reply_comment_id=:reply
-</pre>
+    <section>
+        <h2>Or do it by hand</h2>
+        <p>Replace <code>facebook.com</code> with <code>facebed.com</code> in the link.</p>
+        <p>In Discord, send <code>s/book/bed</code> right after posting a Facebook link.</p>
+    </section>
 
-            Public comment timestamp links are supported, including replies and available attachments.
+    <section>
+        <h2>What works</h2>
+        <ul>
+            <li>Public posts and group posts</li>
+            <li>Photos, videos, reels and watch links</li>
+            <li>Share links</li>
+            <li>Comments: copy the link from the comment's timestamp</li>
+        </ul>
+        <p class="muted" style="margin-top: 12px">Private, friends-only and 18+ content can't be embedded. For a broken embed, add <code>/dump</code> to the end of the link to report it.</p>
+    </section>
 
-            Reels are supported. Shared videos and reels are not perfectly supported.
-            <br>
-            <hr>
-            <sub>This project is not affiliated in any way with Meta or Facebook.</sub>
-        </body>
-    </html>'
+    <footer>
+        <p><a href="https://github.com/facebed/facebed">Source on GitHub</a></p>
+        <p>Not affiliated with Meta or Facebook.</p>
+    </footer>
+</main>
+<script>
+    const link = document.getElementById('link');
+    const copy = document.getElementById('copy');
+    const result = document.getElementById('result');
+    let converted = '';
+
+    link.addEventListener('input', () => {
+        const value = link.value.trim();
+        const match = value.match(/^(?:https?:\/\/)?(?:www\.|web\.|m\.|mbasic\.)?facebook\.com\/(.+)$/i);
+        converted = match ? `${location.origin}/${match[1]}` : '';
+        copy.disabled = !converted;
+        copy.textContent = 'Copy';
+        result.textContent = converted || (value ? "That doesn't look like a facebook.com link." : '');
+    });
+
+    copy.addEventListener('click', async () => {
+        try {
+            await navigator.clipboard.writeText(converted);
+            copy.textContent = 'Copied';
+        } catch {
+            // clipboard needs https or localhost
+            result.textContent = `Copy this: ${converted}`;
+        }
+    });
+</script>
+</body>
+</html>
