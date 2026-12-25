@@ -25,18 +25,26 @@ Using regex:
 
 ## Deployment
 
-1. Install `python>=3.12` with `pip` and `virtualenv`
-2. Clone this repository
-3. Copy `start.example.py` to `start.py` and edit the `PYTHON` variable to point to your venv or 
-system installation (not recommended)
-4. Copy `user_config.example.py` to `user_config.py` and edit the self-explanatory options
-5. Start the `start.py` script
+1. Install `python>=3.12` and clone this repository
+2. Create a virtual environment and install the dependencies:
+   ```
+   python -m venv .venv
+   .venv/bin/pip install -r requirements.txt
+   ```
+3. Start the server: `.venv/bin/python facebed.py`
 
-## Start command and virtual environment
-I recommend running `facebed` in a virtual environment if you don't want to pollute your
-system-wide python installation.
+To change the defaults, pass a YAML file with `-c config.yaml`. All keys are optional:
 
-Copy `start.example.py` to `start.py` and edit the `PYTHON` variable to the full path of
-your python interpreter. Two examples are provided for running `facebed` in a `venv` virtual environment on
-Windows and Linux. After that, you can start `facebed` by running `python start.py` using your 
-system's python since that script doesn't have any external dependencies.
+```yaml
+host: 0.0.0.0
+port: 9812
+timezone: 7            # UTC offset used for post dates
+banned_users: []       # author IDs to refuse
+notifier_webhook: ''   # Discord webhook for failure reports
+```
+
+`GET /healthz` reports uptime and request and error counts. The `Dockerfile` builds a ready-to-run image.
+
+The server runs on waitress with 16 threads, and each log line shows how long the request took. All Facebook fetches for one request share an 8.5 second limit. A successful embed is kept in memory for 15 minutes, so a deleted or newly private post can still be served for that long; restarting empties the cache.
+
+No Facebook account is used. When Facebook redirects a request to its login page, facebed asks once more with the anonymous `datr` browser cookie from that reply, and keeps no cookie afterwards. Login walls still happen and depend on the server's network.

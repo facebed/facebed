@@ -1,6 +1,7 @@
 curl_cffi==0.15.0
 bottle==0.13.4
-beautifulsoup4==4.13.5
+waitress==3.0.2
+lxml==6.2.1
 discord-webhook==1.4.1
 yattag==1.16.1
 PyYAML==6.0.3
