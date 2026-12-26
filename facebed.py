@@ -399,7 +399,10 @@ class Utils:
         logging.info(f'resolving share link {url}')
         video_only = [part.lower() for part in Utils.path_segments(path)][:2] == ['share', 'v']
 
-        def resolved(target: str) -> str:
+        def resolved(target: str, page: CffiResponse | None = None) -> str:
+            target = normalize_request_path(target)
+            if page is not None:  # the page just read holds the post, so do not fetch it again
+                cffi.prime(JsonParser.ensure_full_url(target), page)
             logging.info(f'resolved to {WWWFB}/{target}')
             return target
 
@@ -427,9 +430,7 @@ class Utils:
             for candidate in [*declared, str(page.url)]:
                 target = Utils.share_target(JsonParser.ensure_full_url(candidate)) if candidate else ''
                 if target:
-                    if has_data:
-                        cffi.prime(JsonParser.ensure_full_url(target), page)
-                    return resolved(target)
+                    return resolved(target, page if has_data else None)
 
             if has_data:
                 return resolved(path)
@@ -1814,28 +1815,38 @@ def format_redirect_page(url: str) -> str:
 
 
 def normalize_request_path(path: str) -> str:
+    """Rewrite link forms that fail as written into ones that work."""
     parsed = urlparse(path)
     route = parsed.path.strip('/')
     query = parse_qs(parsed.query, keep_blank_values=True)
+
+    def post_page(owner: str, post_id: str) -> str:
+        comment_query = {key: query[key] for key in ('comment_id', 'reply_comment_id') if key in query}
+        return parsed._replace(path=f'/{owner}/posts/{post_id}',
+                               query=urlencode(comment_query, doseq=True)).geturl().lstrip('/')
+
+    # chat messages leave text stuck to share codes: "||", "/@name", zero-width spaces
+    share = re.match(r'share/(?:[a-z]/)?[A-Za-z0-9_-]{6,}', route)
+    if share and share[0] != route:
+        return parsed._replace(path=share[0]).geturl()
     if route == 'story.php':
         owners = query.get('id', [])
         stories = query.get('story_fbid', [])
-        if (len(owners) == len(stories) == 1 and re.fullmatch(r'[0-9]+', owners[0])
+        if (len(owners) == len(stories) == 1 and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.]*', owners[0])
                 and re.fullmatch(r'(?:[0-9]+|pfbid[A-Za-z0-9]+)', stories[0])):
             # Legacy story URLs can return login walls for public posts.
-            comment_query = {key: query[key] for key in ('comment_id', 'reply_comment_id') if key in query}
-            return parsed._replace(path=f'/{owners[0]}/posts/{stories[0]}',
-                                   query=urlencode(comment_query, doseq=True)).geturl().lstrip('/')
+            return post_page(owners[0], stories[0])
     if route == 'watch' and len(query.get('v', [])) == 1:
         video_id = re.fullmatch(r'(?:([0-9]+)[ \t\r\n\f\v/]+|/([0-9]+)/)', query['v'][0])
         if video_id:
             query['v'] = [video_id[1] or video_id[2]]
             return parsed._replace(query=urlencode(query, doseq=True)).geturl()
-    if route.startswith('groups/') and len(query.get('multi_permalinks', [])) == 1:
-        post_id = re.fullmatch(r'([0-9]+)(?:\\|seen)', query['multi_permalinks'][0])
+    if re.fullmatch(r'groups/[^/]+', route) and len(query.get('multi_permalinks', [])) == 1:
+        # copied links can carry a stray "\" or "seen" after the ID
+        post_id = re.fullmatch(r'([0-9]+)(?:\\|seen)?', query['multi_permalinks'][0])
         if post_id:
-            query['multi_permalinks'] = [post_id[1]]
-            return parsed._replace(query=urlencode(query, doseq=True)).geturl()
+            # the group page with this parameter is often walled where the post page opens
+            return post_page(route, post_id[1])
     return path
 
 
@@ -1928,7 +1939,9 @@ def preview_tags_post(path: str, page: CffiResponse | None) -> ParsedPost | None
         return None
 
     url, title, text, image = (soup.metas.get(f'og:{name}', '') for name in ('url', 'title', 'description', 'image'))
-    requested = set(JsonParser.get_requested_ids(path))
+    requested = set(JsonParser.get_requested_ids(normalize_request_path(path)))
+    if Utils.is_share_path(path):  # a share code holds no ID; take the ones of the page it led to
+        requested = JsonParser.get_target_ids(soup, Utils.to_path(str(page.url)))
     # identity check: the page's own preview URL must name the requested post
     if not (title and (text or image) and Utils.is_facebook_url(url)
             and requested & set(JsonParser.get_requested_ids(url))):
