@@ -100,7 +100,6 @@
             await navigator.clipboard.writeText(converted);
             copy.textContent = 'Copied';
         } catch {
-            // clipboard needs https or localhost
             result.textContent = `Copy this: ${converted}`;
         }
     });

@@ -75,14 +75,13 @@ class UpstreamException(FacebedException):
 
 
 class CFFI:
-    """Anonymous transport. One session and response cache per incoming request."""
     impersonate: str = 'chrome146'
-    timeout: tuple[float, float] = (3.0, 5.0)  # crawlers give up after about 10 s
-    retry_within: float = 3.0  # a second slow attempt cannot arrive in time
+    timeout: tuple[float, float] = (3.0, 5.0)
+    retry_within: float = 3.0
     retry_statuses: frozenset = frozenset({429, 500, 502, 503, 504})
     max_attempts: int = 2
     max_redirects: int = 10
-    budget: float = 8.5  # all upstream fetches of one request together; crawlers give up after about 10 s
+    budget: float = 8.5
 
     def __init__(self) -> None:
         self._local = threading.local()
@@ -107,7 +106,6 @@ class CFFI:
         finally:
             session, self._local.session = self._local.session, None
             session.close()
-            # do not let an idle thread hold on to its last pages
             self._local.cache = self._local.failures = self._local.last_response = None
 
     @property
@@ -115,7 +113,6 @@ class CFFI:
         return getattr(self._local, 'last_response', None)
 
     def prime(self, url: str, http_response: CffiResponse) -> None:
-        """Let the next GET of url reuse a page that is already downloaded."""
         if getattr(self._local, 'session', None) is not None:
             self._local.cache[url] = http_response
 
@@ -124,7 +121,6 @@ class CFFI:
             key = (url, user_agent) if user_agent else url
             cached = None if bypass_cache else self._local.cache.get(key)
             if cached is None:
-                # another parser must not wait out the same stalled URL again
                 if key in self._local.failures and not bypass_cache:
                     raise self._local.failures[key]
                 try:
@@ -136,7 +132,6 @@ class CFFI:
             return cached
 
     def login_page(self, url: str) -> bytes:
-        """Download a login page for a report; visitors never wait for this."""
         with self.request_scope():
             self._local.want_login_page = True
             return self._request('GET', url, None).content
@@ -152,22 +147,15 @@ class CFFI:
             try:
                 result = self._follow(method, url, headers)
             except RequestsError as e:
-                logging.warning('upstream %s %s failed on attempt %s/%s: %s', method, url, attempt, self.max_attempts, e)
+                logging.warning(f'{method} failed ({attempt}/{self.max_attempts}) {url}: {e}')
                 if attempt == self.max_attempts or time.monotonic() - started >= self.retry_within:
-                    raise UpstreamException(f'Facebook request failed for {url}: {e}') from e
+                    raise UpstreamException(f'cannot fetch {url}: {e}') from e
             else:
-                # GET statuses are retried by fetch_page, which keeps pages that have data
                 if method == 'GET' or result.status_code not in self.retry_statuses or attempt == self.max_attempts:
                     return result
             time.sleep(0.25)
 
     def _follow(self, method: str, url: str, headers: dict | None) -> CffiResponse:
-        """Follow redirects by hand so that every hop stays on https Facebook.
-
-        Facebook sends a cookie-less browser to login for reels and many posts, and hands it an
-        anonymous browser ID (datr, no account) in that reply. A real browser sends it back and
-        gets the post, so on that redirect we ask once more with it. No cookie is kept afterwards.
-        """
         session = self._local.session
         history = []
         visited = {url}
@@ -180,16 +168,16 @@ class CFFI:
                 kwargs['cookies'] = {'datr': browser_id}
             left = self._local.deadline - time.monotonic()
             if left < 0.3:
-                raise UpstreamException(f'request time limit reached before fetching {current}')
+                raise UpstreamException(f'out of time for {current}')
             connect = min(self.timeout[0], left)
-            timeout = (connect, min(self.timeout[1], left - connect))  # curl allows their sum in total
+            timeout = (connect, min(self.timeout[1], left - connect))
             result = session.request(method, current, allow_redirects=False, timeout=timeout, **kwargs)
             session.cookies.clear()
             location = result.headers.get('Location')
             if not location or result.status_code not in {301, 302, 303, 307, 308}:
                 result.history = history
                 if history:
-                    logging.info('upstream %s %s -> %s status=%s', method, url, result.url, result.status_code)
+                    logging.info(f'{method} {url} -> {result.url} {result.status_code}')
                 return result
             history.append(result)
             current = urljoin(str(result.url), location)
@@ -199,11 +187,10 @@ class CFFI:
                     history, visited, current = [], {url}, url
                     continue
             if Utils.is_auth_path(current) and not self._local.want_login_page:
-                # a login page never holds the post, so do not spend a second downloading it
                 result.url, result.history = current, history
                 return result
             if not Utils.is_facebook_url(current) or current in visited or len(history) > self.max_redirects:
-                raise UpstreamException(f'Facebook returned an unsafe redirect for {url}', result)
+                raise UpstreamException(f'unsafe redirect for {url}', result)
             visited.add(current)
 
 
@@ -225,9 +212,8 @@ cffi = CFFI()
 
 
 class ServiceMetrics:
-    """Counters since start, plus a sliding window that shows how the server is doing right now."""
     window_secs: int = 900
-    min_samples: int = 20  # too few recent requests to judge below this
+    min_samples: int = 20
     degraded_below: float = 0.5
 
     def __init__(self) -> None:
@@ -237,7 +223,7 @@ class ServiceMetrics:
         self._cache_hits = 0
         self._reports_dropped = 0
         self._failures: Counter = Counter()
-        self._recent: deque = deque(maxlen=10_000)  # (finished at, failure reason or '', seconds)
+        self._recent: deque = deque(maxlen=10_000)
         self._lock = threading.Lock()
 
     def record(self, reason: str = '', seconds: float = 0.0, cached: bool = False) -> None:
@@ -290,7 +276,6 @@ def _readable_log_url(url: str) -> str:
             decoded = unquote(match[0], errors='strict')
         except UnicodeDecodeError:
             return match[0]
-        # never let a URL inject control characters or new lines into the log
         return decoded if decoded.isprintable() else match[0]
 
     return re.sub(r'(?:%[0-9a-fA-F]{2})+', decode, url)
@@ -351,7 +336,6 @@ class Utils:
 
     @staticmethod
     def to_path(url_or_path: str) -> str:
-        """Facebook URL (any subdomain) to a path with query; other hosts are returned unchanged."""
         value = str(url_or_path)
         if re.match(r'^(?:www\.|web\.|m\.|mbasic\.)?facebook\.com/', value, re.IGNORECASE):
             value = f'https://{value}'
@@ -378,14 +362,12 @@ class Utils:
 
     @staticmethod
     def share_target(url: str) -> str:
-        """Return the path of url if it names one post, else ''."""
         if urlparse(url).netloc and not Utils.is_facebook_url(url):
             return ''
         path = Utils.to_path(url)
         parts = [part.lower() for part in Utils.path_segments(path)]
         if not parts or parts[0] == 'share' or Utils.is_auth_path(path):
             return ''
-        # a group landing page is not the post
         if parts[0] == 'groups' and (len(parts) <= 2 or parts[-1] == 'about'):
             return path if 'multi_permalinks=' in path else ''
         post_like = {'posts', 'permalink', 'reel', 'watch', 'videos', 'v', 'photos',
@@ -394,14 +376,13 @@ class Utils:
 
     @staticmethod
     def resolve_share_link(path: str) -> str:
-        """Turn a /share/ link into the path of the post it names."""
         url = f'{WWWFB}/{path}'
         logging.info(f'resolving share link {url}')
         video_only = [part.lower() for part in Utils.path_segments(path)][:2] == ['share', 'v']
 
         def resolved(target: str, page: CffiResponse | None = None) -> str:
             target = normalize_request_path(target)
-            if page is not None:  # the page just read holds the post, so do not fetch it again
+            if page is not None:
                 cffi.prime(JsonParser.ensure_full_url(target), page)
             logging.info(f'resolved to {WWWFB}/{target}')
             return target
@@ -410,13 +391,11 @@ class Utils:
             head = cffi.head(url, SHARE_HEAD_USER_AGENT)
             target = Utils.share_target(str(head.url))
             if head.status_code < 400 and target:
-                # share/v links must end at something that can hold a video
                 if not video_only or {'watch', 'reel', 'videos', 'posts', 'permalink', 'groups'}.intersection(Utils.path_segments(target)):
                     return resolved(target)
         except UpstreamException as e:
-            logging.warning('share HEAD failed for %s: %s', url, e)
+            logging.warning(f'share head failed: {e}')
 
-        # the crawler identity first; some links only answer a browser carrying the anonymous ID
         for user_agent in (SHARE_BODY_USER_AGENT, None):
             page = cffi.get(url, user_agent)
             if page.status_code in cffi.retry_statuses:
@@ -439,14 +418,13 @@ class Utils:
                 break
 
         if walled:
-            raise NoDataException(f'Facebook served a login wall for {path}', 'login_wall', page)
-        raise NoDataException('Facebook share link did not resolve to a post', 'share_target_unresolved', page)
+            raise NoDataException('login wall', 'login_wall', page)
+        raise NoDataException('share link did not resolve', 'share_target_unresolved', page)
 
     @staticmethod
     def prettify(txt: str) -> str:
         return indent(txt, indentation ='    ', newline = '\n', indent_text = True)
 
-    # reports hold whole pages and Discord rate-limits them, so only a few may wait; more are dropped
     _reports: queue.Queue = queue.Queue(maxsize=10)
     _reporter: threading.Thread | None = None
     _reporter_lock = threading.Lock()
@@ -464,7 +442,7 @@ class Utils:
             Utils._reports.put_nowait((wh, msg, file_content, filename, embed))
         except queue.Full:
             service_metrics.report_dropped()
-            logging.warning('report queue full, dropped a webhook report')
+            logging.warning('report queue full')
 
     @staticmethod
     def _send_reports():
@@ -475,7 +453,7 @@ class Utils:
                     try:
                         file_content = file_content()
                     except FacebedException as e:
-                        logging.warning(f'could not fetch the report attachment: {e}')
+                        logging.warning(f"couldn't fetch attachment: {e}")
                         file_content = None
                 webhook = DiscordWebhook(url=wh, content=msg, rate_limit_retry=True, timeout=30)
                 if embed:
@@ -486,7 +464,7 @@ class Utils:
             except Exception:
                 logging.warning(f"couldn't warn about {msg or embed}")
             finally:
-                file_content = None  # do not hold the page while waiting for the next report
+                file_content = None
                 Utils._reports.task_done()
 
     @staticmethod
@@ -512,7 +490,6 @@ class Utils:
 
     @staticmethod
     def parse_count(value) -> float:
-        """'1.2K', 1200 and '1,200' to a number; -1 when unreadable."""
         text = str(value).strip().upper().replace(',', '')
         multiplier = {'K': 1e3, 'M': 1e6, 'B': 1e9}.get(text[-1:], 1)
         try:
@@ -522,7 +499,6 @@ class Utils:
 
     @staticmethod
     def get_top_reaction_ids(feedback: dict) -> tuple[str, ...]:
-        """The two most used reactions, or () when Facebook does not say."""
         top = feedback.get('top_reactions') if isinstance(feedback, dict) else None
         edges = top.get('edges') if isinstance(top, dict) else None
         counts = {}
@@ -551,8 +527,6 @@ class Utils:
 
 
 class HtmlDoc:
-    """The parts of a page that facebed reads. The parsed tree is dropped as soon as they are copied out."""
-
     def __init__(self, html: str):
         self.json_blocks: list[dict] = []
         self.canonical: str = ''
@@ -584,7 +558,6 @@ class HtmlDoc:
 
 
 class Jq:
-    # the parsers walk the same JSON trees many times, so walks are kept for one request
     _memo = threading.local()
 
     @staticmethod
@@ -598,7 +571,6 @@ class Jq:
 
     @staticmethod
     def enumerate(obj: dict):
-        """Every value in the tree, dicts first. The returned list is shared: do not modify it."""
         walks = getattr(Jq._memo, 'walks', None)
         if walks is not None and id(obj) in walks:
             return walks[id(obj)][1]
@@ -629,7 +601,7 @@ class Jq:
 
         collect(obj)
         if walks is not None:
-            walks[id(obj)] = (obj, result)  # holding obj keeps its id unique
+            walks[id(obj)] = (obj, result)
         return result
 
     @staticmethod
@@ -730,7 +702,6 @@ class Story:
         else:
             self.attached_story = None
 
-    # TODO: find better format for this
     def get_text(self) -> str:
         text = self.text
         if self.attached_story:
@@ -773,7 +744,6 @@ class Story:
             return [one_img]
         return []
 
-    # facebook broke the original selector for all single-image posts, circa 10/12/2024
     @staticmethod
     def fallback_get_image_link(post_json: dict) -> str:
         for aa in Jq.all(post_json, 'comet_photo_attachment_resolution_renderer'):
@@ -795,7 +765,6 @@ class ParsedPost:
     top_reaction_ids: tuple[str, ...] = ()
 
     def __post_init__(self):
-        # Facebook moves some visitors to web./m.; embeds always link to www
         self.url = re.sub(r'^https://(?:web|m|mbasic)\.facebook\.com/', f'{WWWFB}/', self.url)
 
 
@@ -815,7 +784,6 @@ class JsonParser:
         'story_id', 'storyid', 'fbid', 'legacy_fbid', 'top_level_post_id', 'mf_story_key', 'feedback_id',
     })
     URL_FIELDS = frozenset({'url', 'wwwurl', 'permalink', 'permalink_url', 'shareable_url', 'canonical_url'})
-    # any of these means Facebook sent post content rather than a wall or an empty shell
     DATA_KEYS = frozenset({
         'i18n_reaction_count', 'short_form_video_context', 'unified_reactors', 'preferred_body',
         'message_preferred_body', 'prefetch_uris_v2', 'browser_native_hd_url', 'browser_native_sd_url',
@@ -864,7 +832,6 @@ class JsonParser:
 
     @staticmethod
     def get_requested_ids(post_path: str) -> list[str]:
-        """The post/video/photo IDs a Facebook URL names."""
         parsed = urlparse(JsonParser.ensure_full_url(post_path))
         query = parse_qs(parsed.query)
         ids = [value for key in ('story_fbid', 'fbid', 'v', 'multi_permalinks', 'post_id')
@@ -892,7 +859,6 @@ class JsonParser:
 
     @staticmethod
     def mentions(value, ids: set[str]) -> bool:
-        """Does this JSON subtree name one of the IDs, in an ID or permalink field?"""
         if isinstance(value, dict):
             if ids & JsonParser.direct_ids(value):
                 return True
@@ -908,10 +874,6 @@ class JsonParser:
 
     @staticmethod
     def pick(candidates: list, ids: set[str]) -> dict | None:
-        """The candidate that names the requested post; the first one when no ID is known.
-
-        This is the wrong-post guard: pages also carry related and recommended posts.
-        """
         candidates = [c for c in candidates if isinstance(c, dict)]
         if not ids:
             return candidates[0] if candidates else None
@@ -919,7 +881,6 @@ class JsonParser:
 
     @staticmethod
     def get_target_ids(html_parser: HtmlDoc, post_path: str) -> set[str]:
-        """URL IDs plus the aliases Facebook proves: its redirect and its page route."""
         ids = set(JsonParser.get_requested_ids(post_path))
         page = cffi.last_response
         if page is not None and page.history:
@@ -955,7 +916,7 @@ class JsonParser:
         routes = {str(route.get('canonicalRouteName', '')) for route in JsonParser.get_routes(html_parser)}
         for name, reason in JsonParser.UNSUPPORTED_ROUTES.items():
             if name in routes:
-                raise UnsupportedRouteException(f'{post_path} is not a post ({reason})', reason)
+                raise UnsupportedRouteException(f'not a post ({reason})', reason)
         final_url = final_url or post_path
         if JsonParser.has_post_data(html_parser) and not Utils.is_auth_path(final_url):
             return
@@ -968,11 +929,10 @@ class JsonParser:
             reason = 'private_group_post_unavailable'
         else:
             reason = 'no_data'
-        raise NoDataException(f'Facebook served no post data for {post_path}', reason)
+        raise NoDataException('no post data', reason)
 
     @staticmethod
     def is_preview_only(html_parser: HtmlDoc) -> bool:
-        """A post page that arrived with preview tags but none of its data."""
         return (any(str(route.get('canonicalRouteName', '')).endswith('CometSinglePostRoute')
                     for route in JsonParser.get_routes(html_parser))
                 and not JsonParser.has_post_data(html_parser))
@@ -982,7 +942,7 @@ class JsonParser:
     def fetch_page(post_path: str):
         url = JsonParser.ensure_full_url(post_path)
         if not Utils.is_facebook_url(url):
-            raise UnsupportedRouteException('refusing to fetch non-Facebook host')
+            raise UnsupportedRouteException('not a facebook url')
         with cffi.request_scope():
             page = cffi.get(url)
             html_parser = page.__dict__.get('doc') or HtmlDoc(page.text)
@@ -993,9 +953,8 @@ class JsonParser:
                     html_parser = HtmlDoc(page.text)
                 if page.status_code >= 400 and not JsonParser.has_post_data(html_parser):
                     if JsonParser.is_login_wall(html_parser, str(page.url)):
-                        raise NoDataException(f'Facebook served a login wall for {post_path}', 'login_wall', page)
-                    raise UpstreamException(f'Facebook returned HTTP {page.status_code} for {url}', page)
-            # Facebook sends some posts without their data about half the time; asking again works
+                        raise NoDataException('login wall', 'login_wall', page)
+                    raise UpstreamException(f'HTTP {page.status_code} for {url}', page)
             started = time.monotonic()
             for _ in range(2):
                 if time.monotonic() - started > 3.0 or not JsonParser.is_preview_only(html_parser):
@@ -1004,7 +963,7 @@ class JsonParser:
                 try:
                     page = cffi.get(url, bypass_cache=True)
                 except UpstreamException:
-                    break  # out of time or network trouble: keep the preview page we have
+                    break
                 html_parser = page.__dict__.get('doc') or HtmlDoc(page.text)
             page.doc = html_parser
             JsonParser.check_page_or_raise(html_parser, post_path, str(page.url))
@@ -1026,13 +985,13 @@ class JsonParser:
         if not candidate_blocks:
             if any(route.get('canonicalRouteName') == 'comet.fbweb.CometGroupAboutRoute'
                    for route in JsonParser.get_routes(html_parser)):
-                raise NoDataException('Facebook showed the group page instead of the post',
+                raise NoDataException('got group page instead of post',
                                       'private_group_post_unavailable')
             raise ParseException('cannot find post json')
         if ids:
             candidate_blocks = [bloc for bloc in candidate_blocks if JsonParser.mentions(bloc, ids)]
             if not candidate_blocks:
-                raise NoDataException('Facebook response did not contain the requested post', 'target_payload_missing')
+                raise NoDataException('cannot find requested post', 'target_payload_missing')
 
         def score_block(bloc: dict) -> int:
             score = 0
@@ -1190,7 +1149,7 @@ class JsonParser:
         with JsonParser.fetch_page(post_path) as html_parser:
             ids = JsonParser.get_target_ids(html_parser, post_path)
             if Utils.is_share_path(post_path) and not ids:
-                raise NoDataException('Facebook response did not identify the requested share post',
+                raise NoDataException('cannot identify share post',
                                       'target_payload_missing')
             post_json = JsonParser.get_post_node(html_parser, ids)
             likes, cmts, shares, top_reaction_ids = JsonParser.get_interaction_counts(post_json)
@@ -1209,7 +1168,6 @@ class JsonParser:
                     story_dict = sections['content']['story']
 
             story = Story(story_dict)
-            # Facebook redirects some post links to the video itself
             visited = Utils.path_segments(post_path) + Utils.path_segments(str(getattr(cffi.last_response, 'url', '')))
             if not story.video_links and {'reel', 'watch', 'videos', 'v'}.intersection(visited):
                 try:
@@ -1222,7 +1180,6 @@ class JsonParser:
                 url for url in (html_parser.canonical, story.url)
                 if url and Utils.is_facebook_url(url) and known.intersection(JsonParser.get_requested_ids(url))
             ), JsonParser.ensure_full_url(post_path))
-            # drop the title slug that canonical /posts/ URLs carry
             post_url = re.sub(r'(/posts/)(?:[^?#]*/)?(\d+)/?(?:[?#].*)?$', r'\1\2', post_url)
 
             group_name = JsonParser.get_group_name(html_parser, ids)
@@ -1231,14 +1188,11 @@ class JsonParser:
             if story.author_id in config['banned_users']:
                 return banned(post_url)
 
-            # TODO: support normal /watch here
             return ParsedPost(link_header, story.get_text().strip(), story.image_links, post_url, post_date,
                               likes, cmts, shares, story.video_links, top_reaction_ids)
 
 
 class CommentParser:
-    """Select one comment without borrowing content from its parent story."""
-
     @staticmethod
     def get_target(post_path: str) -> tuple[str, str | None] | None:
         query = parse_qs(urlparse(post_path).query, keep_blank_values=True)
@@ -1248,12 +1202,11 @@ class CommentParser:
         reply = query.get('reply_comment_id')
         if (len(comment) != 1 or not re.fullmatch(r'[0-9]+', comment[0]) or (reply is not None and (
                 len(reply) != 1 or not re.fullmatch(r'[0-9]+', reply[0]) or reply[0] == comment[0]))):
-            raise NoDataException('Invalid or ambiguous Facebook comment identity', 'invalid_comment_target')
+            raise NoDataException('invalid comment id', 'invalid_comment_target')
         return comment[0], reply[0] if reply is not None else None
 
     @staticmethod
     def decode_id(node: dict) -> tuple[str, str] | None:
-        """A comment's opaque id is base64 of comment:<post>_<comment>."""
         encoded = str(node.get('id') or '')
         try:
             decoded = base64.b64decode(encoded + '=' * (-len(encoded) % 4), validate=True).decode('utf-8')
@@ -1292,8 +1245,6 @@ class CommentParser:
                         continue
                 except NoDataException:
                     continue
-                # Facebook may write the permalink with a pfbid alias; the
-                # comment's own ID still names the numeric parent post.
                 if post_ids.intersection(JsonParser.get_requested_ids(url)) or (decoded and decoded[0] in post_ids):
                     return True
             return False
@@ -1311,9 +1262,7 @@ class CommentParser:
                 if names_target(node):
                     candidates.append(node)
         if not candidates:
-            raise NoDataException('Facebook response did not contain the requested comment', 'comment_payload_missing')
-        # Full comment renderers include attachments and feedback; timestamp and
-        # parent-reference fragments with the same ID must not shadow them.
+            raise NoDataException('cannot find requested comment', 'comment_payload_missing')
         return max(candidates, key=lambda node: (
             'attachments' in node, 'preferred_body' in node, isinstance(node.get('feedback'), dict), len(node),
         ))
@@ -1334,8 +1283,6 @@ class CommentParser:
             if video:
                 videos.append(video)
                 continue
-            # These are direct fields of the selected attachment, never an
-            # image discovered in a reply, author avatar or parent-post subtree.
             for key in ('animated_image', 'sticker_image', 'image', 'photo_image', 'fallback_image'):
                 image = media.get(key)
                 link = image.get('uri') if isinstance(image, dict) else None
@@ -1368,7 +1315,6 @@ class CommentParser:
         with JsonParser.fetch_page(post_path) as html_parser:
             post_ids = JsonParser.get_target_ids(html_parser, post_path)
             blocks = html_parser.json_blocks
-            # A photo permalink names the photo; its comments name the photo's post.
             for block in blocks:
                 for media in Jq.all(block, 'currMedia'):
                     if not isinstance(media, dict) or str(media.get('id')) not in post_ids:
@@ -1380,7 +1326,7 @@ class CommentParser:
             comment = CommentParser.select_comment(blocks, target, post_ids)
             author = comment['author']
             if not isinstance(author.get('name'), str) or not author['name']:
-                raise ParseException('Facebook comment has no author name')
+                raise ParseException('cannot find comment author')
             url = JsonParser.ensure_full_url(post_path)
             if author.get('id') in config['banned_users']:
                 return banned(url)
@@ -1390,11 +1336,11 @@ class CommentParser:
             text = body.get('text', '') if isinstance(body, dict) else ''
             images, videos = CommentParser.get_media(comment)
             if not isinstance(text, str) or not (text.strip() or images or videos):
-                raise NoDataException('Requested comment has no available text or media', 'comment_content_unavailable')
+                raise NoDataException('empty comment', 'comment_content_unavailable')
             reactions, replies, reaction_ids = CommentParser.get_counts(comment)
             timestamp = comment.get('created_time')
             if not isinstance(timestamp, int):
-                raise ParseException('Facebook comment has no creation timestamp')
+                raise ParseException('cannot find comment date')
             return ParsedPost(author['name'] + ' (💬)', text.strip(), images, url,
                               timestamp, reactions, replies, 'null', videos, reaction_ids)
 
@@ -1409,7 +1355,7 @@ class SinglePhotoParser:
         if node is not None:
             return node
         if candidates:
-            raise NoDataException(f'Facebook response did not contain the requested {what}', 'target_payload_missing')
+            raise NoDataException(f'cannot find requested {what}', 'target_payload_missing')
         raise ParseException(f'Cannot process {what}')
 
     @staticmethod
@@ -1424,7 +1370,6 @@ class SinglePhotoParser:
                 picked = data_nodes[0]
             content_node = SinglePhotoParser.require(picked, blocks, 'photo')
 
-            # reactions are keyed by the photo's post, not by the photo
             related = set(ids)
             for source in (content_node, content_node.get('container_story'), content_node.get('creation_story')):
                 if isinstance(source, dict):
@@ -1490,7 +1435,6 @@ class ReelsParser:
 
     @staticmethod
     def direct_video_url(node: dict) -> str | None:
-        """A playable URL held by this node itself, not by something nested deeper."""
         for source in (node, node.get('videoDeliveryLegacyFields')):
             if isinstance(source, dict):
                 for key in ReelsParser.VIDEO_KEYS:
@@ -1516,7 +1460,7 @@ class ReelsParser:
                 legacy = node.get('videoDeliveryLegacyFields')
                 if ids & (JsonParser.direct_ids(node) | JsonParser.direct_ids(legacy if isinstance(legacy, dict) else {})):
                     return ReelsParser.direct_video_url(node)
-            raise NoDataException('Facebook response did not contain the requested video', 'target_video_payload_missing')
+            raise NoDataException('cannot find requested video', 'target_video_payload_missing')
         if nodes:
             return ReelsParser.direct_video_url(nodes[0])
         raise ParseException('Invalid reels link (vn)')
@@ -1530,13 +1474,12 @@ class ReelsParser:
         if node is not None:
             return node
         if ids:
-            raise NoDataException('Facebook response did not contain the requested video', 'target_video_payload_missing')
+            raise NoDataException('cannot find requested video', 'target_video_payload_missing')
         raise ParseException('Invalid reels link (cn)')
 
     @staticmethod
     def get_reaction_counts(html_parser: HtmlDoc, is_ig: bool, ids: set[str]) -> tuple[str, str, str]:
         def walk(value, ours: bool):
-            """Feedback objects that hang off a node carrying one of our IDs."""
             if isinstance(value, dict):
                 own = JsonParser.direct_ids(value)
                 if own:
@@ -1554,7 +1497,7 @@ class ReelsParser:
                  if Jq.has(bloc, 'unified_reactors') and JsonParser.mentions(bloc, ids)
                  for fb in walk(bloc, False)]
         if not found:
-            raise ParseException('Cannot associate reactions with requested video')
+            raise ParseException('cannot find video reactions')
 
         def reactors(fb: dict) -> float:
             return Utils.parse_count((fb.get('unified_reactors') or {}).get('count', 0))
@@ -1601,7 +1544,6 @@ class ReelsParser:
 
 
 class VideoWatchParser:
-    # excluding group post video since they are handled by jsonparser
     @staticmethod
     def get_content_node(html_parser: HtmlDoc, ids: set[str]) -> dict:
         candidates = []
@@ -1613,7 +1555,7 @@ class VideoWatchParser:
             return node
         generic = urlparse(html_parser.canonical).path.rstrip('/') == '/watch'
         if generic or (ids and candidates):
-            raise NoDataException('Facebook served a watch feed instead of the requested video',
+            raise NoDataException('got watch feed instead of video',
                                   'target_video_payload_missing')
         raise ParseException('Invalid watch link (cn)')
 
@@ -1626,7 +1568,6 @@ class VideoWatchParser:
             return content_node['owner']
         nodes = [node for root in (content_node, *html_parser.json_blocks)
                  for node in Jq.enumerate(root) if named(node)]
-        # the content node is already ours; elsewhere the owner's node must name the video
         node = next((n for n in Jq.enumerate(content_node) if named(n)), None) or JsonParser.pick(nodes, ids)
         if node:
             return node['owner']
@@ -1672,18 +1613,16 @@ def format_error_message_embed(original_url: str) -> str:
 
 
 def is_post_route(path: str) -> bool:
-    username = '[a-zA-Z0-9-._]*'  # also covers /watch
+    username = '[a-zA-Z0-9-._]*'
     route = '/' + urlparse(path).path.lstrip('/')
     return bool(re.match(rf'/(?:groups/|permalink\.php|story\.php|photo|{username}/(?:posts|photos(?:/|$)))', route))
 
 
 def media_hints(links: list[str]) -> dict[str, tuple[int, int, str]]:
-    """Map media URL to (width, height, thumbnail URL) from the page already fetched."""
     page = cffi.last_response
     if page is None or not links:
         return {}
     wanted, hints = set(links), {}
-    # decode only the JSON blocks that mention one of the files, not the whole page again
     names = {urlparse(link).path.rsplit('/', 1)[-1] for link in links} - {''}
     for raw in re.findall(r'<script type="application/json"[^>]*>(.*?)</script>', page.text, re.S):
         if not any(name in raw for name in names):
@@ -1696,7 +1635,7 @@ def media_hints(links: list[str]) -> dict[str, tuple[int, int, str]]:
             width, height = node.get('width'), node.get('height')
             if not (type(width) is int and type(height) is int and width > 0 and height > 0):
                 continue
-            if isinstance(node.get('uri'), str) and node['uri'] in wanted:  # a still image
+            if isinstance(node.get('uri'), str) and node['uri'] in wanted:
                 hints[node['uri']] = (width, height, '')
                 continue
             thumb = node.get('preferred_thumbnail')
@@ -1704,7 +1643,7 @@ def media_hints(links: list[str]) -> dict[str, tuple[int, int, str]]:
             uri = image.get('uri') if isinstance(image, dict) else None
             if not isinstance(uri, str) or not Utils.is_safe_media_url(uri):
                 continue
-            for child in Jq.enumerate(node):  # the video node that owns a delivery URL
+            for child in Jq.enumerate(node):
                 for value in child.values():
                     if isinstance(value, str) and value in wanted:
                         hints[value] = (width, height, uri)
@@ -1712,7 +1651,6 @@ def media_hints(links: list[str]) -> dict[str, tuple[int, int, str]]:
 
 
 def public_cdn(url: str) -> str:
-    """Swap an ISP-local Facebook cache host for the public one (the signature still holds)."""
     return re.sub(r'^https://(video|scontent)[.-][a-z0-9-]+\.fna\.fbcdn\.net/', r'https://\1.xx.fbcdn.net/', url)
 
 
@@ -1734,7 +1672,6 @@ def format_reel_post_embed(post: ParsedPost) -> str:
             video_meta_tags,
             f'<meta property="og:video:width" content="{width}"/>',
             f'<meta property="og:video:height" content="{height}"/>',
-            # no size for the thumbnail: Facebook gives none and it often differs from the video
             *([f'<meta property="og:image" content="{escape(public_cdn(thumbnail))}"/>'] if thumbnail else []),
         ])
     reaction_str = Utils.format_reactions_str(post.likes, post.comments, post.shares, post.top_reaction_ids)
@@ -1778,7 +1715,6 @@ def format_full_post_embed(post: ParsedPost) -> str:
     reaction_str = Utils.format_reactions_str(post.likes, post.comments, post.shares, post.top_reaction_ids)
     url = escape(quote(post.url))
 
-    # TODO: organize and duplicate the neccessary tags
     return Utils.prettify(f'''<!DOCTYPE html>
         <html lang="">
         <head>
@@ -1815,7 +1751,6 @@ def format_redirect_page(url: str) -> str:
 
 
 def normalize_request_path(path: str) -> str:
-    """Rewrite link forms that fail as written into ones that work."""
     parsed = urlparse(path)
     route = parsed.path.strip('/')
     query = parse_qs(parsed.query, keep_blank_values=True)
@@ -1825,7 +1760,6 @@ def normalize_request_path(path: str) -> str:
         return parsed._replace(path=f'/{owner}/posts/{post_id}',
                                query=urlencode(comment_query, doseq=True)).geturl().lstrip('/')
 
-    # chat messages leave text stuck to share codes: "||", "/@name", zero-width spaces
     share = re.match(r'share/(?:[a-z]/)?[A-Za-z0-9_-]{6,}', route)
     if share and share[0] != route:
         return parsed._replace(path=share[0]).geturl()
@@ -1834,7 +1768,6 @@ def normalize_request_path(path: str) -> str:
         stories = query.get('story_fbid', [])
         if (len(owners) == len(stories) == 1 and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.]*', owners[0])
                 and re.fullmatch(r'(?:[0-9]+|pfbid[A-Za-z0-9]+)', stories[0])):
-            # Legacy story URLs can return login walls for public posts.
             return post_page(owners[0], stories[0])
     if route == 'watch' and len(query.get('v', [])) == 1:
         video_id = re.fullmatch(r'(?:([0-9]+)[ \t\r\n\f\v/]+|/([0-9]+)/)', query['v'][0])
@@ -1842,10 +1775,8 @@ def normalize_request_path(path: str) -> str:
             query['v'] = [video_id[1] or video_id[2]]
             return parsed._replace(query=urlencode(query, doseq=True)).geturl()
     if re.fullmatch(r'groups/[^/]+', route) and len(query.get('multi_permalinks', [])) == 1:
-        # copied links can carry a stray "\" or "seen" after the ID
         post_id = re.fullmatch(r'([0-9]+)(?:\\|seen)?', query['multi_permalinks'][0])
         if post_id:
-            # the group page with this parameter is often walled where the post page opens
             return post_page(route, post_id[1])
     return path
 
@@ -1855,7 +1786,6 @@ FALLBACK_ERRORS = (NoDataException, ParseException, UpstreamException,
 
 
 def dispatch_post(path: str, share_path: str | None = None) -> ParsedPost:
-    """Try the parsers that fit the route, most specific first."""
     parsed = urlparse(path)
     route = parsed.path.lstrip('/')
     video = None
@@ -1874,14 +1804,11 @@ def dispatch_post(path: str, share_path: str | None = None) -> ParsedPost:
     elif is_post_route(path):
         chain = [(JsonParser.process_post, path)]
     else:
-        raise UnsupportedRouteException('unsupported Facebook route')
-    # a link to an image in a comment needs priority, it returns a different link
+        raise UnsupportedRouteException('unsupported route')
     if '3' in parse_qs(parsed.query).get('type', []) and chain[0][0] != CommentParser.process_post:
         chain.insert(0, (PhotocomParser.process_post, path))
     if share_path not in (None, path) and chain[0][0] != CommentParser.process_post:
         chain.append((JsonParser.process_post, share_path))
-        # the share page is often the reel page itself; read it as one before the generic parser,
-        # which finds no caption or counts there
         if chain[0][0] == ReelsParser.process_post:
             chain.insert(1, (ReelsParser.process_post, share_path))
 
@@ -1897,14 +1824,13 @@ def dispatch_post(path: str, share_path: str | None = None) -> ParsedPost:
             errors.append(e)
             continue
         if post.url == BANNED_URL:
-            return post  # never let another parser show what was refused
+            return post
         if not post.author_name or (video and not post.video_links):
             partial = partial or post
             continue
         return post
     if partial:
         return partial
-    # report the most telling failure: a named reason, then a page to debug
     raise (next((e for e in errors if isinstance(e, NoDataException) and e.reason_code != 'no_data'), None)
            or next((e for e in errors if isinstance(e, ParseException) and e.html), None)
            or errors[0])
@@ -1918,7 +1844,7 @@ def handle_facebook_path(path: str) -> ParsedPost:
         path = Utils.resolve_share_link(path)
         if target is not None:
             if CommentParser.get_target(path) not in (None, target):
-                raise NoDataException('Share resolution changed the requested comment', 'comment_identity_mismatch')
+                raise NoDataException('share link changed the comment', 'comment_identity_mismatch')
             parsed = urlparse(path)
             query = parse_qs(parsed.query, keep_blank_values=True)
             query['comment_id'] = [target[0]]
@@ -1929,8 +1855,6 @@ def handle_facebook_path(path: str) -> ParsedPost:
 
 
 def preview_tags_post(path: str, page: CffiResponse | None) -> ParsedPost | None:
-    """Title, text and image from a post page that has preview tags but no story data."""
-    # the tags name no author ID, so this cannot honour banned_users
     if page is None or config['banned_users'] or CommentParser.get_target(path):
         return None
     soup = HtmlDoc(page.text)
@@ -1940,9 +1864,8 @@ def preview_tags_post(path: str, page: CffiResponse | None) -> ParsedPost | None
 
     url, title, text, image = (soup.metas.get(f'og:{name}', '') for name in ('url', 'title', 'description', 'image'))
     requested = set(JsonParser.get_requested_ids(normalize_request_path(path)))
-    if Utils.is_share_path(path):  # a share code holds no ID; take the ones of the page it led to
+    if Utils.is_share_path(path):
         requested = JsonParser.get_target_ids(soup, Utils.to_path(str(page.url)))
-    # identity check: the page's own preview URL must name the requested post
     if not (title and (text or image) and Utils.is_facebook_url(url)
             and requested & set(JsonParser.get_requested_ids(url))):
         return None
@@ -1951,7 +1874,6 @@ def preview_tags_post(path: str, page: CffiResponse | None) -> ParsedPost | None
 
 
 def report_payload(path: str, page: CffiResponse | None) -> tuple[bytes | Callable[[], bytes], str]:
-    """What to attach for a page: its bytes, or a deferred download for a redirect to login."""
     if page is None:
         return b'', ''
     if page.status_code in (301, 302, 303, 307, 308) and Utils.is_auth_path(str(page.url)):
@@ -1962,7 +1884,6 @@ def report_payload(path: str, page: CffiResponse | None) -> tuple[bytes | Callab
 
 def report_page(title: str, color: str, path: str, detail: str,
                 page_bytes: bytes | Callable[[], bytes] = b'', filename: str = ''):
-    """Send a failure or dump report, with the page attached, to the notifier webhook."""
     url = JsonParser.ensure_full_url(path)
     embed = DiscordEmbed(title=title, color=color,
                          description=f'🔗 [`/{path.lstrip("/")}`]({url})\n{detail}'[:4000])
@@ -1982,8 +1903,8 @@ def report_filename(path: str, content: bytes) -> str:
 
 
 def report_failure(path: str, error: Exception):
-    logging.warning('embed fallback reason=%s url=%s detail=%s', getattr(error, 'reason_code', 'internal_error'),
-                    f'{WWWFB}/{path}', ' '.join(str(error).split()))
+    reason = getattr(error, 'reason_code', 'internal_error')
+    logging.warning(f'{reason} on {WWWFB}/{path}: {" ".join(str(error).split())}')
     if isinstance(error, NoDataException):
         page = error.upstream_response or cffi.last_response
         detail = f'🚧 `{error.reason_code}` {error}'
@@ -2005,12 +1926,11 @@ def healthz():
     response.headers['Cache-Control'] = 'no-store'
     with _embed_cache_lock:
         cache_entries = len(_embed_cache)
-    # always 200: "degraded" usually means Facebook is walling us, which a restart does not fix
     return json.dumps({**service_metrics.snapshot(), 'cache_entries': cache_entries,
                        'reports_queued': Utils._reports.qsize()})
 
 
-EMBED_CACHE_SECONDS = 900  # same lifetime as the Cache-Control on success
+EMBED_CACHE_SECONDS = 900
 EMBED_CACHE_ENTRIES = 2000
 _embed_cache: OrderedDict = OrderedDict()
 _embed_cache_lock = threading.Lock()
@@ -2055,7 +1975,7 @@ def index(path: str):
         return result
 
     started = time.perf_counter()
-    failure = None  # stays None for links that are not posts, which are not counted
+    failure = None
     with cffi.request_scope(), Jq.memo():
         try:
             post = handle_facebook_path(path)
@@ -2079,7 +1999,7 @@ def index(path: str):
                         request.environ['facebed.post_title'] = post.author_name
                         failure = ''
                 except Exception:
-                    logging.warning('preview-tag fallback failed\n%s', traceback.format_exc())
+                    logging.warning(f"couldn't preview /{path}\n{traceback.format_exc()}")
 
         if failure is not None:
             service_metrics.record(failure, time.perf_counter() - started)
@@ -2125,11 +2045,10 @@ def log_to_logger(fn):
 
 
 def limit_memory_arenas():
-    """glibc gives busy threads their own heaps and keeps them; two are enough for these short bursts."""
     try:
-        ctypes.CDLL(None).mallopt(-8, 2)  # M_ARENA_MAX
+        ctypes.CDLL(None).mallopt(-8, 2)
     except (OSError, AttributeError):
-        pass  # not glibc
+        pass
 
 
 def main():
@@ -2172,8 +2091,6 @@ def main():
     logging.info(f'listening on {config["host"]}:{config["port"]}')
     app.install(log_to_logger)
     limit_memory_arenas()
-    # A threaded server: one slow Facebook fetch must not stall every other link.
-    # clear_untrusted_proxy_headers=False keeps request.url on https behind a tunnel.
     app.run(host=config['host'], port=config['port'], quiet=True, server='waitress', threads=16,
             clear_untrusted_proxy_headers=False)
 
