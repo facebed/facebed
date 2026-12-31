@@ -119,6 +119,7 @@ docker run -d -p 9812:9812 -v "$PWD/config.yaml:/facebed/config.yaml:ro" ghcr.io
 ## How it behaves
 
 - No Facebook account is used. If Facebook redirects a request to its login page, facebed retries once with the anonymous `datr` cookie from that reply and doesn't keep it.
+- Discord shows a [component embed](https://docs.discord.com/developers/link-previews/component-embeds). It is limited to 3,000 bytes, so long text is cut to make room for the media. Other apps use the Open Graph tags.
 - Successful embeds are cached in memory for 15 minutes, so a deleted post can still show for that long. Restart to clear the cache.
 - Facebook fetches for one request are limited to 8.5 seconds in total.
 - Failure reports are dropped if they arrive faster than Discord accepts them.
