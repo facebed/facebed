@@ -13,6 +13,7 @@ import threading
 import time
 import traceback
 from collections import Counter, OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
@@ -209,6 +210,7 @@ config: dict = {}
 default_config: dict = yaml.safe_load(CONFIG_STR)
 app: Bottle = Bottle()
 cffi = CFFI()
+_share_pool = ThreadPoolExecutor(max_workers=4)
 
 
 class ServiceMetrics:
@@ -422,6 +424,28 @@ class Utils:
         raise NoDataException('share link did not resolve', 'share_target_unresolved', page)
 
     @staticmethod
+    def share_sharer(path: str) -> str:
+        url = f'{WWWFB}/{path}'
+        deadline = time.monotonic() + 4
+        for attempt in range(2):
+            try:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                with CffiSession(impersonate='chrome131_android', default_headers=True,
+                                 headers={'accept-language': 'en-US,en;q=0.9'},
+                                 discard_cookies=True) as session:
+                    page = session.get(url, allow_redirects=True, timeout=left)
+                label = BloksParser.sharer(page.text)
+                if label:
+                    return re.sub(r'^Shared by\s+', '', label, count=1, flags=re.IGNORECASE)
+                if 'XWebLite' in page.text and 'sharer_top' not in page.text:
+                    return ''
+            except Exception as error:
+                logging.debug(f'sharer lookup failed {url}: {error}')
+        return ''
+
+    @staticmethod
     def prettify(txt: str) -> str:
         return indent(txt, indentation ='    ', newline = '\n', indent_text = True)
 
@@ -557,6 +581,128 @@ class HtmlDoc:
                 self.has_login_form |= any(i.get('type') == 'password' for i in element.iter('input'))
 
 
+class BloksParser:
+    @staticmethod
+    def _balanced(text: str, start: int) -> str:
+        depth = 0
+        quoted = False
+        escaped = False
+        for i in range(start, len(text)):
+            char = text[i]
+            if quoted:
+                if escaped:
+                    escaped = False
+                elif char == '\\':
+                    escaped = True
+                elif char == '"':
+                    quoted = False
+            elif char == '"':
+                quoted = True
+            elif char == '{':
+                depth += 1
+            elif char == '}':
+                depth -= 1
+                if depth == 0:
+                    return text[start:i + 1]
+        return ''
+
+    @staticmethod
+    def _load(text: str) -> dict:
+        text = re.sub(r'\\x([0-9a-fA-F]{2})', r'\\u00\1', text)
+        converted = []
+        i = 0
+        while i < len(text):
+            char = text[i]
+            if char == '"':
+                end = i + 1
+                escaped = False
+                while end < len(text):
+                    if escaped:
+                        escaped = False
+                    elif text[end] == '\\':
+                        escaped = True
+                    elif text[end] == '"':
+                        end += 1
+                        break
+                    end += 1
+                converted.append(text[i:end])
+                i = end
+            elif char in '{,':
+                converted.append(char)
+                i += 1
+                while i < len(text) and text[i].isspace():
+                    converted.append(text[i])
+                    i += 1
+                if i < len(text) and text[i] not in '"{}[]':
+                    end = i
+                    while end < len(text) and text[end] not in ': \t\r\n{}[],"':
+                        end += 1
+                    if end < len(text) and text[end] == ':':
+                        converted.append(json.dumps(text[i:end], ensure_ascii=False))
+                        converted.append(':')
+                        i = end + 1
+            else:
+                converted.append(char)
+                i += 1
+        return json.loads(''.join(converted))
+
+    @staticmethod
+    def payload(html: str) -> dict:
+        marker = html.find('StartFBLOXWebBloks')
+        start = html.find('payload:{', marker) if marker >= 0 else -1
+        if start < 0:
+            return {}
+        raw = BloksParser._balanced(html, start + len('payload:'))
+        if not raw:
+            return {}
+        try:
+            return BloksParser._load(raw)
+        except (TypeError, ValueError):
+            return {}
+
+    @staticmethod
+    def _walk(value, path=()):
+        if isinstance(value, dict):
+            yield value, path
+            for item in value.values():
+                yield from BloksParser._walk(item, path + (value,))
+        elif isinstance(value, list):
+            for item in value:
+                yield from BloksParser._walk(item, path)
+
+    @staticmethod
+    def _headers(value) -> list[str]:
+        found = []
+        if isinstance(value, dict):
+            if value.get('-') == 'Header' and isinstance(value.get('0'), str):
+                found.append(value['0'])
+            for item in value.values():
+                found.extend(BloksParser._headers(item))
+        elif isinstance(value, list):
+            for item in value:
+                found.extend(BloksParser._headers(item))
+        return found
+
+    @staticmethod
+    def sharer(html: str) -> str:
+        for node, path in BloksParser._walk(BloksParser.payload(html)):
+            raw = node.get('fblox.eng')
+            if not isinstance(raw, str):
+                continue
+            try:
+                metadata = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if metadata.get('component_type') != 'upsell_open_app' or metadata.get('upsell_name') != 'sharer_top':
+                continue
+            for ancestor in reversed(path):
+                for header in BloksParser._headers(ancestor):
+                    label = ' '.join(unescape(header).split())
+                    if label:
+                        return label[:200]
+        return ''
+
+
 class Jq:
     _memo = threading.local()
 
@@ -676,7 +822,7 @@ class Story:
         elif story_json.get('text') and isinstance(story_json['text'], str):
             self.text = story_json['text']
         else:
-            self.text = Jq.first(story_json, 'text') or ''
+            self.text = Story.own_text(story_json)
 
         self.image_links = self.get_image_links_post_json(story_json)
         self.video_links = self.get_video_links(story_json)
@@ -701,6 +847,20 @@ class Story:
             self.video_links.extend([x for x in self.attached_story.video_links if x not in self.video_links])
         else:
             self.attached_story = None
+
+    @staticmethod
+    def own_text(value) -> str:
+        if isinstance(value, dict):
+            if isinstance(value.get('text'), str):
+                return value['text']
+            for key, item in value.items():
+                if key != 'attached_story' and (found := Story.own_text(item)):
+                    return found
+        elif isinstance(value, list):
+            for item in value:
+                if found := Story.own_text(item):
+                    return found
+        return ''
 
     def get_text(self) -> str:
         text = self.text
@@ -1840,18 +2000,28 @@ def handle_facebook_path(path: str) -> ParsedPost:
     target = CommentParser.get_target(path)
     path = normalize_request_path(path)
     share_path = path if Utils.is_share_path(path) else None
-    if share_path:
-        path = Utils.resolve_share_link(path)
-        if target is not None:
-            if CommentParser.get_target(path) not in (None, target):
-                raise NoDataException('share link changed the comment', 'comment_identity_mismatch')
-            parsed = urlparse(path)
-            query = parse_qs(parsed.query, keep_blank_values=True)
-            query['comment_id'] = [target[0]]
-            if target[1] is not None:
-                query['reply_comment_id'] = [target[1]]
-            path = parsed._replace(query=urlencode(query, doseq=True)).geturl()
-    return dispatch_post(path, share_path)
+    share_future = _share_pool.submit(Utils.share_sharer, share_path) if share_path else None
+    try:
+        if share_path:
+            path = Utils.resolve_share_link(path)
+            if target is not None:
+                if CommentParser.get_target(path) not in (None, target):
+                    raise NoDataException('share link changed the comment', 'comment_identity_mismatch')
+                parsed = urlparse(path)
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                query['comment_id'] = [target[0]]
+                if target[1] is not None:
+                    query['reply_comment_id'] = [target[1]]
+                path = parsed._replace(query=urlencode(query, doseq=True)).geturl()
+        post = dispatch_post(path, share_path)
+        if share_future:
+            sharer = share_future.result()
+            if sharer:
+                logging.info(f'{WWWFB}/{share_path} SharedBy {sharer}')
+        return post
+    finally:
+        if share_future and not share_future.done():
+            share_future.cancel()
 
 
 def preview_tags_post(path: str, page: CffiResponse | None) -> ParsedPost | None:
