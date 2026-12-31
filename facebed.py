@@ -25,6 +25,7 @@ from urllib.parse import quote as _quote_
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
 
 import crawleruseragents
+from curl_cffi.curl import CURL_WRITEFUNC_ERROR
 from curl_cffi.requests import Session as CffiSession
 from curl_cffi.requests import Response as CffiResponse
 from curl_cffi.requests import RequestsError
@@ -83,12 +84,13 @@ class CFFI:
     max_attempts: int = 2
     max_redirects: int = 10
     budget: float = 8.5
+    post_block_marks: tuple[bytes, ...] = (b'CometSinglePostDialogContentQueryRelayPreloader', b'i18n_reaction_count')
 
     def __init__(self) -> None:
         self._local = threading.local()
 
     @contextmanager
-    def request_scope(self):
+    def request_scope(self, whole_page: bool = False):
         if getattr(self._local, 'session', None) is not None:
             yield
             return
@@ -102,6 +104,7 @@ class CFFI:
         self._local.last_response = None
         self._local.deadline = time.monotonic() + self.budget
         self._local.want_login_page = False
+        self._local.whole_page = whole_page
         try:
             yield
         finally:
@@ -132,6 +135,18 @@ class CFFI:
             self._local.last_response = cached
             return cached
 
+    def parse(self, parser: Callable[[str], 'ParsedPost'], target: str) -> 'ParsedPost':
+        try:
+            post = parser(target)
+            if post.author_name or not getattr(self.last_response, 'cut', False):
+                return post
+        except FALLBACK_ERRORS:
+            if not getattr(self.last_response, 'cut', False):
+                raise
+        self._local.whole_page = True
+        self._local.cache.clear()
+        return parser(target)
+
     def login_page(self, url: str) -> bytes:
         with self.request_scope():
             self._local.want_login_page = True
@@ -156,6 +171,33 @@ class CFFI:
                     return result
             time.sleep(0.25)
 
+    def _send(self, method: str, url: str, **kwargs) -> CffiResponse:
+        if method != 'GET' or self._local.whole_page:
+            return self._local.session.request(method, url, **kwargs)
+        body = bytearray()
+        scanned = 0
+        cut = False
+
+        def receive(chunk: bytes) -> int:
+            nonlocal scanned, cut
+            body.extend(chunk)
+            while (end := body.find(b'</script>', scanned)) >= 0:
+                start, scanned = scanned, end + len(b'</script>')
+                if all(body.find(mark, start, end) >= 0 for mark in self.post_block_marks):
+                    del body[scanned:]
+                    cut = True
+                    return CURL_WRITEFUNC_ERROR
+            return len(chunk)
+
+        try:
+            result = self._local.session.request(method, url, content_callback=receive, **kwargs)
+        except RequestsError as e:
+            if not cut:
+                raise
+            result = e.response
+        result.content, result.cut = bytes(body), cut
+        return result
+
     def _follow(self, method: str, url: str, headers: dict | None) -> CffiResponse:
         session = self._local.session
         history = []
@@ -172,7 +214,7 @@ class CFFI:
                 raise UpstreamException(f'out of time for {current}')
             connect = min(self.timeout[0], left)
             timeout = (connect, min(self.timeout[1], left - connect))
-            result = session.request(method, current, allow_redirects=False, timeout=timeout, **kwargs)
+            result = self._send(method, current, allow_redirects=False, timeout=timeout, **kwargs)
             session.cookies.clear()
             location = result.headers.get('Location')
             if not location or result.status_code not in {301, 302, 303, 307, 308}:
@@ -1976,7 +2018,7 @@ def dispatch_post(path: str, share_path: str | None = None) -> ParsedPost:
     partial = None
     for parser, target in chain:
         try:
-            post = parser(target)
+            post = cffi.parse(parser, target)
         except FALLBACK_ERRORS as e:
             if not isinstance(e, FacebedException):
                 cause, e = e, ParseException(f'{type(e).__name__}: {e}')
@@ -2146,7 +2188,7 @@ def index(path: str):
 
     started = time.perf_counter()
     failure = None
-    with cffi.request_scope(), Jq.memo():
+    with cffi.request_scope(whole_page=dump_requested), Jq.memo():
         try:
             post = handle_facebook_path(path)
             result = format_full_post_embed(post)
