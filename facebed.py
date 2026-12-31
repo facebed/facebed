@@ -1658,49 +1658,32 @@ COMPONENT_EMBED_MAX_BYTES = 3000
 
 
 def escape_markdown(text: str) -> str:
-    parts = re.split(r'(https?://[^\s<>]+)', text)
-    parts[::2] = [re.sub(r'([\\*_~`|\[\]<]|^[ \t]*[#>-])', lambda m: f'{m[0][:-1]}\\{m[0][-1]}', part, flags=re.M)
-                  for part in parts[::2]]
-    return ''.join(parts)
+    url_or_special = r'(https?://[^\s<>]+)|[\\*_~`|\[\]<]|^[#>-]'
+    return re.sub(url_or_special, lambda m: m[1] or f'\\{m[0]}', text, flags=re.M)
+
+
+def text_components(*lines: str) -> list[dict]:
+    return [{'type': 10, 'content': line} for line in lines if line]
 
 
 def format_component_embed(post: ParsedPost, media_links: list[str]) -> str:
-    author = escape_markdown(' '.join(post.author_name.split())[:200] or 'Facebook')
-    url = quote(post.url).replace('(', '%28').replace(')', '%29')
+    title = f'**[{escape_markdown(post.author_name or "Facebook")}]({quote(post.url)})**'
+    media = [{'media': {'url': public_cdn(link)}} for link in media_links]
+    gallery = [{'type': 12, 'items': media}] if media else []
     reactions = Utils.format_reactions_str(post.likes, post.comments, post.shares, post.top_reaction_ids)
-    if len(post.image_links) > 4 and not post.video_links:
-        reactions = ' • '.join(filter(None, [reactions, 'contains 4+ images']))
-    credit = ' • '.join(filter(None, [Utils.timestamp_to_str(post.date), get_credit()]))
-    links = [public_cdn(link) for link in media_links]
+    more_images = 'contains 4+ images' if len(post.image_links) > 4 and not post.video_links else ''
+    footer = text_components(reactions, more_images, f'{Utils.timestamp_to_str(post.date)} • {get_credit()}'.lstrip(' •'))
+    full_text = post.text.strip()
 
-    def render(size: int) -> str:
-        text = post.text[:size]
-        if size < len(post.text):
-            text = re.sub(r'https?://\S*$', '', text).rstrip() + '…'
-        # One component per line: some Discord views collapse newlines inside a text component.
-        components = [{'type': 10, 'content': line}
-                      for line in (f'**[{author}]({url})**', escape_markdown(text).strip(), reactions, credit) if line]
-        if links:
-            gallery = {'type': 12, 'items': [{'media': {'url': link}} for link in links]}
-            components.insert(-2 if reactions else -1, gallery)
+    # Shorten the text until the payload fits.
+    for size in range(1024, -1, -10):
+        text = full_text if len(full_text) <= size else full_text[:size] + '…'
+        components = text_components(title, escape_markdown(text)) + gallery + footer
         payload = {'component': {'type': 17, 'accent_color': 0x0866ff, 'components': components}}
-        # Non-ASCII stays raw: \uXXXX escapes count toward the byte limit at full length.
-        return json.dumps(payload, ensure_ascii=False, separators=(',', ':')).replace('<', '\\u003c')
-
-    def fits(size: int) -> bool:
-        return len(render(size).encode()) <= COMPONENT_EMBED_MAX_BYTES
-
-    while links and not fits(0):
-        links.pop()
-    if not fits(0) or (media_links and not links):
-        return ''
-    low, high = 0, min(len(post.text), 1024)
-    if fits(high):
-        low = high
-    while high - low > 1:
-        middle = (low + high) // 2
-        low, high = (middle, high) if fits(middle) else (low, middle)
-    return f'<script id="discord:component-embed" type="application/json">{render(low)}</script>'
+        content = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).replace('<', '\\u003c')
+        if len(content.encode()) <= COMPONENT_EMBED_MAX_BYTES:
+            return f'<script id="discord:component-embed" type="application/json">{content}</script>'
+    return ''
 
 
 def format_reel_post_embed(post: ParsedPost) -> str:
@@ -1745,8 +1728,9 @@ def format_reel_post_embed(post: ParsedPost) -> str:
             <meta http-equiv="refresh" content="0;url={url}"/>
             <meta name="twitter:card" content="player"/>
             <meta name="theme-color" content="#0866ff"/>
+            {format_component_embed(post, post.video_links)}
         </head>
-        </html>''').replace('</head>', f'{format_component_embed(post, post.video_links)}</head>', 1)
+        </html>''')
 
 
 def format_full_post_embed(post: ParsedPost) -> str:
@@ -1778,8 +1762,9 @@ def format_full_post_embed(post: ParsedPost) -> str:
             <meta http-equiv="refresh" content="0;url={url}"/>
             <meta name="twitter:card" content="summary_large_image"/>
             <meta name="theme-color" content="#0866ff"/>
+            {format_component_embed(post, post.image_links[:4])}
         </head>
-        </html>''').replace('</head>', f'{format_component_embed(post, post.image_links[:4])}</head>', 1)
+        </html>''')
 
 
 def format_redirect_page(url: str) -> str:
